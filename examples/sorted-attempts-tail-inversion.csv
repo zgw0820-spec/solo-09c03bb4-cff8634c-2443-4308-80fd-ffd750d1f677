@@ -1,0 +1,10 @@
+request_id,attempt_no,upstream,upstream_status,latency_ms
+dup-1,1,router-1,200,40
+dup-1,2,router-2,200,55
+dup-2,1,payments-a,502,120
+dup-2,2,payments-b,504,3000
+dup-2,3,payments-a,200,210
+orphan-1,1,ghost-upstream,200,10
+solo-2,1,orders-2,200,88
+zz-tail,1,never-matched-upstream,200,9
+aaa-tail,1,never-matched-upstream,200,8

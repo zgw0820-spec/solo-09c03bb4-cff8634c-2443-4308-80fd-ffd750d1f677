@@ -10,6 +10,12 @@
             attempts  —— 上游尝试日志（兼容 attempt/attempt_log/...）
         也支持 application/json：
             {"requests": "<CSV 文本>", "attempts": "<CSV 文本>"}
+        顺序声明（可选，二选一或同时给且取值一致）：
+            请求头 X-Input-Order: sorted-request-id
+            查询参数 ?input_order=sorted-request-id
+        声明后假定两份 CSV 均按 request_id 原字符串非递减排列（允许同号），
+        走有序归并：不建 SQLite 索引、不另存整份日志；实际出现逆序即失败，
+        若响应已开始则中止流，不作正常结束。不声明则沿用全量索引路径。
 
     GET  /healthz         健康检查
     GET  /                用法说明
@@ -37,6 +43,7 @@ from starlette.datastructures import UploadFile
 
 from .join_core import (
     CsvFormatError,
+    CsvOrderError,
     find_join_column,
     left_join_ndjson,
     read_header,
@@ -52,6 +59,15 @@ logger = logging.getLogger("csvjoin.api")
 TMP_ROOT = os.environ.get("CSVJOIN_TMPDIR") or None
 if TMP_ROOT:
     Path(TMP_ROOT).mkdir(parents=True, exist_ok=True)
+
+# 调用方声明“两份 CSV 都按 request_id 原字符串非递减排列（允许同号）”
+# 的唯一取值。声明后走有序归并：不建 SQLite 索引、不另存整份日志。
+# 声明方式（任选其一，同时给时必须一致）：
+#   请求头 X-Input-Order: sorted-request-id
+#   查询参数 ?input_order=sorted-request-id
+SORTED_ORDER_TOKEN = "sorted-request-id"
+SORTED_HEADER_NAME = "x-input-order"
+SORTED_QUERY_PARAM = "input_order"
 
 REQUEST_ALIASES = {
     "requests",
@@ -80,11 +96,14 @@ ATTEMPT_ALIASES = {
 
 app = FastAPI(
     title="CSV Request/Attempt Left Join",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "低内存流式左联接：按请求文件行序返回 NDJSON，"
         "同 request_id 的每个 请求行×尝试行 pair 输出一行，"
         "无匹配尝试时 attempt=null。"
+        "调用方可声明两份 CSV 均按 request_id 原字符串非递减排列"
+        "（X-Input-Order: sorted-request-id），声明后走有序归并，"
+        "不建 SQLite 索引、不另存整份日志；逆序即中止流。"
     ),
 )
 
@@ -141,6 +160,12 @@ _DEMO_HTML = """<!doctype html>
  <label>尝试日志 attempts <input type="file" id="att" accept=".csv,text/csv"></label>
 </div>
 <div class="row">
+ <label style="flex-direction:row;align-items:center;gap:6px">
+   <input type="checkbox" id="sorted">
+   声明两份 CSV 均按 request_id 原字符串非递减排列（X-Input-Order: sorted-request-id）
+ </label>
+</div>
+<div class="row">
  <button id="go">开始联接</button>
  <button id="stop" class="secondary" disabled>停止（断连）</button>
  <span id="stat"></span>
@@ -156,11 +181,15 @@ document.getElementById('go').onclick = async () => {
   if (!req || !att) { alert('请先选择两份 CSV'); return; }
   const fd = new FormData();
   fd.append('requests', req); fd.append('attempts', att);
+  const headers = {};
+  if (document.getElementById('sorted').checked) {
+    headers['X-Input-Order'] = 'sorted-request-id';
+  }
   controller = new AbortController();
   document.getElementById('stop').disabled = false;
   out.textContent = ''; let n = 0; const t0 = performance.now();
   try {
-    const resp = await fetch('/join', {method:'POST', body:fd, signal:controller.signal});
+    const resp = await fetch('/join', {method:'POST', body:fd, signal:controller.signal, headers});
     if (!resp.ok) { out.textContent = 'HTTP ' + resp.status + '\\n' + await resp.text(); return; }
     const reader = resp.body.getReader();
     const dec = new TextDecoder(); let buf = '';
@@ -205,6 +234,13 @@ async def root() -> JSONResponse:
             ],
             "output": "application/x-ndjson; charset=utf-8",
             "record": {"request": "object", "attempt": "object|null"},
+            "sorted_inputs_declaration": (
+                "请求头 X-Input-Order: sorted-request-id 或查询参数 "
+                "?input_order=sorted-request-id：声明两份 CSV 均按 "
+                "request_id 原字符串非递减排列（允许同号），"
+                "改走有序归并，不建 SQLite 索引、不另存整份日志；"
+                "实际出现逆序则中止已开始的流"
+            ),
             "example_curl": (
                 'curl -N -F "requests=@requests.csv" '
                 '-F "attempts=@attempts.csv" http://127.0.0.1:8000/join'
@@ -312,6 +348,44 @@ def _validate_headers(
         )
 
 
+def resolve_sorted_inputs(request: Request) -> bool:
+    """解析调用方对输入顺序的声明（请求头 / 查询参数，二选一或同时给）。
+
+    只接受精确值 ``sorted-request-id``；给了别的值直接 400，
+    避免调用方以为自己走了有序归并、实际却默默回退到索引路径。
+    """
+    header_value = request.headers.get(SORTED_HEADER_NAME)
+    query_value = request.query_params.get(SORTED_QUERY_PARAM)
+    values = {v.strip() for v in (header_value, query_value) if v is not None}
+    if not values:
+        return False
+    if values != {SORTED_ORDER_TOKEN}:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"只接受 {SORTED_HEADER_NAME} 请求头或 "
+                f"?{SORTED_QUERY_PARAM}= 查询参数的值为 "
+                f"{SORTED_ORDER_TOKEN!r}（声明两份 CSV 均按 request_id "
+                f"原字符串非递减排列，允许同号）；收到的值={sorted(values)}"
+            ),
+        )
+    return True
+
+
+def _assert_seekable(
+    requests_binary: BinaryIO, attempts_binary: BinaryIO
+) -> None:
+    """有序归并需要按位置回读同号尝试段；不可 seek 的流提前 400。"""
+    if not requests_binary.seekable() or not attempts_binary.seekable():
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "声明 sorted-request-id 后服务端需要按位置回读同号尝试段，"
+                "上传流必须可随机访问（multipart 磁盘 spool / JSON 文本均支持）"
+            ),
+        )
+
+
 async def _resolve_json_body(
     request: Request,
 ) -> tuple[BinaryIO, BinaryIO]:
@@ -376,10 +450,18 @@ async def join_logs(request: Request) -> StreamingResponse:
     # 提前校验：此时尚未发送 200 响应头，错误可以正常返回 4xx
     _validate_headers(requests_binary, attempts_binary)
 
-    job_dir = Path(
-        tempfile.mkdtemp(prefix="csvjoin-", dir=TMP_ROOT)
-    )
-    logger.info("job %s start (tmp=%s)", job_dir.name, job_dir)
+    sorted_inputs = resolve_sorted_inputs(request)
+    if sorted_inputs:
+        # 有序归并要 seek 回读同号尝试段；不满足就赶在响应头之前 400
+        _assert_seekable(requests_binary, attempts_binary)
+        # 有序路径不建作业目录、不建 SQLite 索引
+        job_dir: Path | None = None
+        logger.info("sorted-merge job start (no index, no temp job dir)")
+    else:
+        job_dir = Path(
+            tempfile.mkdtemp(prefix="csvjoin-", dir=TMP_ROOT)
+        )
+        logger.info("job %s start (tmp=%s)", job_dir.name, job_dir)
 
     async def managed_body():
         try:
@@ -388,25 +470,43 @@ async def join_logs(request: Request) -> StreamingResponse:
                 attempts_binary,
                 job_dir,
                 is_disconnected=request.is_disconnected,
+                sorted_inputs=sorted_inputs,
             ):
                 yield line
+        except CsvOrderError:
+            # 响应头/正文可能已经发出：无法再改 HTTP 状态码，
+            # 按约定记录后直接中止流，绝不作正常结束。
+            logger.exception(
+                "sorted-merge job failed: declared order violated; aborting stream"
+            )
+            raise
         except asyncio.CancelledError:
             # 真实客户端断连时 uvicorn/Starlette 会取消该任务
-            logger.info(
-                "job %s cancelled because client disconnected", job_dir.name
-            )
+            if job_dir is not None:
+                logger.info(
+                    "job %s cancelled because client disconnected",
+                    job_dir.name,
+                )
+            else:
+                logger.info(
+                    "sorted-merge job cancelled because client disconnected"
+                )
             raise
         except Exception:
-            logger.exception("job %s failed", job_dir.name)
+            logger.exception(
+                "job %s failed", job_dir.name if job_dir else "sorted-merge"
+            )
             raise
         finally:
-            # 无论正常结束、校验/处理异常还是客户端断连取消，都清理本次目录
-            shutil.rmtree(job_dir, ignore_errors=True)
-            logger.info(
-                "job %s temp cleaned (exists=%s)",
-                job_dir.name,
-                job_dir.exists(),
-            )
+            # 无论正常结束、校验/处理异常还是客户端断连取消，都清理本次目录。
+            # 有序归并路径没有作业目录，这里自然跳过。
+            if job_dir is not None:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                logger.info(
+                    "job %s temp cleaned (exists=%s)",
+                    job_dir.name,
+                    job_dir.exists(),
+                )
 
     return StreamingResponse(
         managed_body(),

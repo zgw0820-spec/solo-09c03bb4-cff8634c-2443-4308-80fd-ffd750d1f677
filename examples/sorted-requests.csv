@@ -1,0 +1,6 @@
+request_id,method,path,status,start_time
+dup-1,GET,/api/v1/dup,200,2026-11-27T09:00:01Z
+dup-1,GET,/api/v1/dup/retry,200,2026-11-27T09:00:02Z
+dup-2,POST,/api/v1/pay,504,2026-11-27T09:00:05Z
+solo-1,GET,/api/v1/health,200,2026-11-27T09:00:09Z
+solo-2,GET,/api/v1/orders/7,200,2026-11-27T09:00:12Z

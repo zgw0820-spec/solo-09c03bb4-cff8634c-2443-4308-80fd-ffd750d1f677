@@ -7,6 +7,8 @@
   C. 整理（索引）尝试日志阶段客户端断开：尽快停止、有日志、临时目录清理
   D. 300 万匹配行单请求：结果条数正确，服务器 RSS 不随匹配行数膨胀
   E. 两个并发作业：各自结果正确，结束后临时目录全部清理
+  F. 声明 sorted-request-id 走有序归并：重复号各自展开、无索引临时目录、
+     尾部逆序在响应已开始后中止流（curl 非零退出），不声明时同数据走默认路径
 
 运行：
   PYTHONPATH=/tmp/pylibs python3 scripts/live_verify.py
@@ -367,6 +369,113 @@ def scenario_concurrent() -> None:
     check("E 并发作业后无临时目录残留", wait_no_leftovers())
 
 
+def scenario_sorted_merge() -> None:
+    sorted_req = REPO / "examples" / "sorted-requests.csv"
+    sorted_att = REPO / "examples" / "sorted-attempts.csv"
+    tail_bad_att = REPO / "examples" / "sorted-attempts-tail-inversion.csv"
+    expected = (
+        REPO / "examples" / "sorted-expected-output.ndjson"
+    ).read_text()
+
+    # F1 健康有序输入：输出与期望逐行一致（重复号各自展开全部匹配）
+    out_file = OUT / "sorted_ok.ndjson"
+    with out_file.open("wb") as f:
+        cp = subprocess.run(
+            [
+                "curl",
+                "-sS",
+                "-H",
+                "X-Input-Order: sorted-request-id",
+                "-F",
+                f"requests=@{sorted_req}",
+                "-F",
+                f"attempts=@{sorted_att}",
+                f"{BASE}/join",
+            ],
+            stdout=f,
+            stderr=subprocess.PIPE,
+        )
+    body = out_file.read_text()
+    rows = [json.loads(line) for line in body.splitlines() if line]
+    dup1_paths = [
+        r["request"]["path"]
+        for r in rows
+        if r["request"]["request_id"] == "dup-1"
+    ]
+    check(
+        "F 有序归并：输出与期望一致且 curl 正常结束",
+        cp.returncode == 0 and body == expected and len(rows) == 9,
+        f"rc={cp.returncode} rows={len(rows)}",
+    )
+    check(
+        "F 有序归并：同号请求行各自展开全部尝试",
+        dup1_paths == [
+            "/api/v1/dup",
+            "/api/v1/dup",
+            "/api/v1/dup/retry",
+            "/api/v1/dup/retry",
+        ],
+        f"dup1_paths={dup1_paths}",
+    )
+    # 有序路径不建作业目录：没有任何 csvjoin-* 残留
+    check(
+        "F 有序归并：不建索引临时目录",
+        wait_no_leftovers() and not leftover_jobs(),
+        f"left={leftover_jobs()}",
+    )
+
+    # F2 尾部逆序（两行孤儿尝试 zz-tail -> aaa-tail）：200 头已发、
+    # 9 行正常记录到达后流被中止，curl 必须非零退出
+    proc = subprocess.Popen(
+        [
+            "curl",
+            "-sS",
+            "-N",
+            "-H",
+            "X-Input-Order: sorted-request-id",
+            "-F",
+            f"requests=@{sorted_req}",
+            "-F",
+            f"attempts=@{tail_bad_att}",
+            f"{BASE}/join",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    out, err = proc.communicate(timeout=60)
+    partial = [ln for ln in out.decode().splitlines() if ln.strip()]
+    check(
+        "F 尾部逆序：响应已开始后中止（curl 非零退出）",
+        proc.returncode != 0 and len(partial) == 9,
+        f"rc={proc.returncode} partial_lines={len(partial)} "
+        f"err={err.decode()[:120]}",
+    )
+    check("F 尾部逆序后无临时目录残留", wait_no_leftovers())
+
+    # F3 同一份逆序数据，不声明有序 -> 默认 SQLite 路径照常完整出数
+    cp = subprocess.run(
+        [
+            "curl",
+            "-sS",
+            "-F",
+            f"requests=@{sorted_req}",
+            "-F",
+            f"attempts=@{tail_bad_att}",
+            f"{BASE}/join",
+        ],
+        capture_output=True,
+        text=True,
+    )
+    default_rows = [
+        json.loads(line) for line in cp.stdout.splitlines() if line.strip()
+    ]
+    check(
+        "F 未声明时沿用默认索引路径（逆序数据也完整出数）",
+        cp.returncode == 0 and len(default_rows) == 9,
+        f"rc={cp.returncode} rows={len(default_rows)}",
+    )
+
+
 def main() -> int:
     if VERIFY_DIR.exists():
         shutil.rmtree(VERIFY_DIR, ignore_errors=True)
@@ -379,6 +488,7 @@ def main() -> int:
         scenario_index_disconnect(server)
         scenario_rss(server)
         scenario_concurrent()
+        scenario_sorted_merge()
     finally:
         if server is not None:
             server.send_signal(signal.SIGTERM)
